@@ -270,7 +270,48 @@ extern "system" {
         lpCaption: *const WCHAR,
         uType: u32,
     ) -> i32;
+
+    pub fn RegisterRawInputDevices(
+        pRawInputDevices: *const RAWINPUTDEVICE,
+        uiNumDevices: u32,
+        cbSize: u32,
+    ) -> BOOL;
+    pub fn GetRawInputData(
+        hRawInput: isize,
+        uiCommand: u32,
+        pData: *mut c_void,
+        pcbSize: *mut u32,
+        cbSizeHeader: u32,
+    ) -> u32;
+    pub fn GetRawInputDeviceInfoW(
+        hDevice: HANDLE,
+        uiCommand: u32,
+        pData: *mut c_void,
+        pcbSizeInChars: *mut u32,
+    ) -> u32;
 }
+
+// ---- Raw Input: tells us which mouse actually moved ----
+#[repr(C)]
+pub struct RAWINPUTDEVICE {
+    pub usUsagePage: u16,
+    pub usUsage: u16,
+    pub dwFlags: u32,
+    pub hwndTarget: HANDLE,
+}
+
+#[repr(C)]
+pub struct RAWINPUTHEADER {
+    pub dwType: u32,
+    pub dwSize: u32,
+    pub hDevice: HANDLE,
+    pub wParam: usize,
+}
+
+pub const RIDEV_INPUTSINK: u32 = 0x0000_0100;
+pub const RID_INPUT: u32 = 0x1000_0003;
+pub const RIDI_DEVICENAME: u32 = 0x2000_0007;
+pub const WM_INPUT: u32 = 0x00FF;
 
 pub const MB_ICONERROR: u32 = 0x0000_0010;
 pub const MF_CHECKED: u32 = 0x0000_0008;

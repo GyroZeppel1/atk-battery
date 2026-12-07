@@ -10,6 +10,7 @@ mod winui;
 
 use atk_core::win::{wide, HANDLE};
 use atk_core::{scan, DeviceReading, Power, ScanOptions};
+use std::collections::HashMap;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -38,6 +39,11 @@ struct App {
     updated: Arc<Mutex<String>>,
     interval: Arc<AtomicU64>,
     settings: settings::Settings,
+    /// VID/PID of the mouse that moved most recently, from Raw Input.
+    last_used: Mutex<Option<(u16, u16)>>,
+    /// Raw Input device handle -> VID/PID, so we do not ask for the name on
+    /// every single mouse event.
+    dev_cache: Mutex<HashMap<isize, (u16, u16)>>,
     tx: Sender<()>,
 }
 
@@ -95,6 +101,8 @@ impl App {
             updated: Arc::new(Mutex::new(String::new())),
             interval: Arc::new(AtomicU64::new(60)),
             settings: settings::Settings::default(),
+            last_used: Mutex::new(None),
+            dev_cache: Mutex::new(HashMap::new()),
             tx,
         }
     }
@@ -147,9 +155,10 @@ impl App {
     }
 
     fn refresh_tray(&mut self) {
-        let (lowest, tip): (Option<(u8, bool)>, String) = {
+        let (selected, tip): (Option<(u8, bool)>, String) = {
             let rows = self.rows.lock().unwrap();
             let updated = self.updated.lock().unwrap().clone();
+            let last = *self.last_used.lock().unwrap();
 
             // The tray has room for exactly one ring, so surface the lowest
             // reading: with two mice in rotation, the one about to die is the
@@ -158,7 +167,19 @@ impl App {
                 .iter()
                 .filter_map(|d| d.result.as_ref().ok().map(|v| (d, v)))
                 .min_by_key(|(_, v)| v.percent)
-                .map(|(_, v)| (v.percent, matches!(v.power, Power::Charging | Power::Full)));
+                .map(|(d, _)| d);
+
+            // The device the user last moved wins, even if it is asleep: the
+            // tray is meant to answer "how is the mouse in my hand doing?".
+            let recent = last.and_then(|(v, p)| rows.iter().find(|d| d.vid == v && d.pid == p));
+            let chosen = recent.or(lowest);
+
+            let selected = chosen.and_then(|d| {
+                d.result
+                    .as_ref()
+                    .ok()
+                    .map(|v| (v.percent, matches!(v.power, Power::Charging | Power::Full)))
+            });
 
             let tip = if rows.is_empty() {
                 "ATK 电量 · 未检测到设备".to_string()
@@ -173,10 +194,10 @@ impl App {
                 t.push_str(&updated);
                 t
             };
-            (lowest, tip)
+            (selected, tip)
         };
         unsafe {
-            let new_icon = match lowest {
+            let new_icon = match selected {
                 Some((pct, charging)) => icon::make_icon(pct, charging),
                 None => icon::make_idle_icon(),
             };
@@ -315,6 +336,74 @@ unsafe extern "system" fn wndproc(hwnd: HANDLE, msg: u32, wp: usize, lp: isize) 
             InvalidateRect(hwnd, ptr::null(), 0);
             0
         }
+        WM_INPUT => {
+            let hraw = wp as isize;
+            let hdr_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+            let mut size: u32 = 0;
+            GetRawInputData(hraw, RID_INPUT, ptr::null_mut(), &mut size, hdr_size);
+            if size == 0 || size > 2048 {
+                return 0;
+            }
+            let mut buf = vec![0u8; size as usize];
+            if GetRawInputData(
+                hraw,
+                RID_INPUT,
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+                &mut size,
+                hdr_size,
+            ) == u32::MAX
+            {
+                return 0;
+            }
+            let hdev = (*(buf.as_ptr() as *const RAWINPUTHEADER)).hDevice;
+            if hdev.is_null() {
+                return 0;
+            }
+
+            let a = app();
+            let key = hdev as isize;
+            let cached = a.dev_cache.lock().unwrap().get(&key).copied();
+            let id = match cached {
+                Some(v) => Some(v),
+                None => {
+                    let mut nlen: u32 = 0;
+                    GetRawInputDeviceInfoW(hdev, RIDI_DEVICENAME, ptr::null_mut(), &mut nlen);
+                    if nlen == 0 {
+                        return 0;
+                    }
+                    let mut nb = vec![0u16; nlen as usize];
+                    if GetRawInputDeviceInfoW(
+                        hdev,
+                        RIDI_DEVICENAME,
+                        nb.as_mut_ptr() as *mut std::ffi::c_void,
+                        &mut nlen,
+                    ) == u32::MAX
+                    {
+                        return 0;
+                    }
+                    let name = String::from_utf16_lossy(&nb);
+                    match parse_vid_pid(&name) {
+                        Some(v) => {
+                            a.dev_cache.lock().unwrap().insert(key, v);
+                            Some(v)
+                        }
+                        None => None,
+                    }
+                }
+            };
+
+            if let Some(id) = id {
+                let mut last = a.last_used.lock().unwrap();
+                if *last != Some(id) {
+                    *last = Some(id);
+                    drop(last);
+                    // Switched mice: rescan now so the ring follows immediately
+                    // instead of waiting out the current interval.
+                    let _ = a.tx.send(());
+                }
+            }
+            0
+        }
         WM_APP_TRAY => {
             let ev = (lp as u32) & 0xFFFF;
             if ev == WM_LBUTTONUP {
@@ -444,6 +533,17 @@ fn main() {
         a.add_tray();
         a.start_worker(rx);
 
+        // Watch every mouse, even while our window is not focused, so the
+        // tray can follow whichever device the user actually picked up.
+        let rid = RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x02,
+            dwFlags: RIDEV_INPUTSINK,
+            hwndTarget: hwnd,
+        };
+        let raw_ok = RegisterRawInputDevices(&rid, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+        log(&format!("raw input registered={}", raw_ok));
+
         // `--tray` is what the Startup shortcut passes: login always stays in
         // the tray. A manual launch follows the user's preference.
         let from_login = std::env::args().any(|arg| arg == "--tray");
@@ -461,4 +561,15 @@ fn main() {
 
         app().remove_tray();
     }
+}
+
+/// Pull VID/PID out of a Raw Input device path such as
+/// `\\?\HID#VID_3554&PID_FA09&MI_00&Col01#...`
+fn parse_vid_pid(path: &str) -> Option<(u16, u16)> {
+    let lower = path.to_ascii_lowercase();
+    let v = lower.find("vid_")? + 4;
+    let vid = u16::from_str_radix(lower.get(v..v + 4)?, 16).ok()?;
+    let p = lower.find("pid_")? + 4;
+    let pid = u16::from_str_radix(lower.get(p..p + 4)?, 16).ok()?;
+    Some((vid, pid))
 }
