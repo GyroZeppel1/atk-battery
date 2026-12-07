@@ -283,6 +283,7 @@ extern "system" {
         pcbSize: *mut u32,
         cbSizeHeader: u32,
     ) -> u32;
+    pub fn GetRawInputBuffer(pData: *mut c_void, pcbSize: *mut u32, cbSizeHeader: u32) -> u32;
     pub fn GetRawInputDeviceInfoW(
         hDevice: HANDLE,
         uiCommand: u32,

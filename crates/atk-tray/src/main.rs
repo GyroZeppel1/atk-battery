@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 use winui::*;
 
 const CLASS_NAME: &str = "AtkBatteryPanel";
@@ -48,6 +49,20 @@ struct App {
 }
 
 static mut APP: *mut App = ptr::null_mut();
+
+/// Wall-clock milliseconds of the last scan, used to rate-limit the rescan
+/// that mouse activity triggers.
+static LAST_SCAN_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Minimum gap between two activity-triggered scans.
+const ACTIVITY_RESCAN_MS: u64 = 400;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 unsafe fn app<'a>() -> &'a mut App {
     &mut *APP
@@ -117,6 +132,7 @@ impl App {
         std::thread::spawn(move || loop {
             let result = scan(&ScanOptions::default());
             let ok = result.iter().any(|r| r.result.is_ok());
+            LAST_SCAN_MS.store(now_ms(), Ordering::Relaxed);
             *rows.lock().unwrap() = result;
             *updated.lock().unwrap() = now_hms();
             unsafe {
@@ -337,70 +353,104 @@ unsafe extern "system" fn wndproc(hwnd: HANDLE, msg: u32, wp: usize, lp: isize) 
             0
         }
         WM_INPUT => {
-            let hraw = wp as isize;
-            let hdr_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
-            let mut size: u32 = 0;
-            GetRawInputData(hraw, RID_INPUT, ptr::null_mut(), &mut size, hdr_size);
-            if size == 0 || size > 2048 {
-                return 0;
-            }
-            let mut buf = vec![0u8; size as usize];
-            if GetRawInputData(
-                hraw,
-                RID_INPUT,
+            // The wParam of WM_INPUT is not a usable HRAWINPUT here (it came
+            // through as 0/1), so read the queue directly instead of decoding
+            // a single event handle.
+            let hdr_size = std::mem::size_of::<RAWINPUTHEADER>();
+            let mut buf = [0u8; 4096];
+            let mut size = buf.len() as u32;
+            let read = GetRawInputBuffer(
                 buf.as_mut_ptr() as *mut std::ffi::c_void,
                 &mut size,
-                hdr_size,
-            ) == u32::MAX
-            {
-                return 0;
-            }
-            let hdev = (*(buf.as_ptr() as *const RAWINPUTHEADER)).hDevice;
-            if hdev.is_null() {
+                hdr_size as u32,
+            );
+            if read == u32::MAX || read == 0 {
                 return 0;
             }
 
+            // GetRawInputBuffer returns the *number of events*; the byte count
+            // comes back through the size parameter. Using the return value as
+            // a byte length made the loop condition never hold, so not a single
+            // event was ever parsed.
             let a = app();
-            let key = hdev as isize;
-            let cached = a.dev_cache.lock().unwrap().get(&key).copied();
-            let id = match cached {
-                Some(v) => Some(v),
-                None => {
-                    let mut nlen: u32 = 0;
-                    GetRawInputDeviceInfoW(hdev, RIDI_DEVICENAME, ptr::null_mut(), &mut nlen);
-                    if nlen == 0 {
-                        return 0;
-                    }
-                    let mut nb = vec![0u16; nlen as usize];
-                    if GetRawInputDeviceInfoW(
-                        hdev,
-                        RIDI_DEVICENAME,
-                        nb.as_mut_ptr() as *mut std::ffi::c_void,
-                        &mut nlen,
-                    ) == u32::MAX
-                    {
-                        return 0;
-                    }
-                    let name = String::from_utf16_lossy(&nb);
-                    match parse_vid_pid(&name) {
-                        Some(v) => {
-                            a.dev_cache.lock().unwrap().insert(key, v);
-                            Some(v)
+            let events = read as usize;
+            let total = size as usize;
+            let mut offset = 0usize;
+            let mut logged_name = false;
+            for _ in 0..events {
+                if offset + hdr_size > total {
+                    break;
+                }
+                let hdr = unsafe { &*(buf.as_ptr().add(offset) as *const RAWINPUTHEADER) };
+                let hdev = hdr.hDevice;
+                let dwsize = hdr.dwSize as usize;
+                if dwsize < hdr_size || offset + dwsize > total {
+                    break;
+                }
+                if !hdev.is_null() {
+                    let key = hdev as isize;
+                    let cached = a.dev_cache.lock().unwrap().get(&key).copied();
+                    let id = match cached {
+                        Some(v) => Some(v),
+                        None => {
+                            let mut nlen: u32 = 0;
+                            GetRawInputDeviceInfoW(
+                                hdev,
+                                RIDI_DEVICENAME,
+                                ptr::null_mut(),
+                                &mut nlen,
+                            );
+                            if nlen == 0 {
+                                None
+                            } else {
+                                let mut nb = vec![0u16; nlen as usize];
+                                if GetRawInputDeviceInfoW(
+                                    hdev,
+                                    RIDI_DEVICENAME,
+                                    nb.as_mut_ptr() as *mut std::ffi::c_void,
+                                    &mut nlen,
+                                ) == u32::MAX
+                                {
+                                    None
+                                } else {
+                                    let name = String::from_utf16_lossy(&nb);
+                                    if !logged_name {
+                                        log(&format!(
+                                            "raw input device: {}",
+                                            name.trim_end_matches('\0')
+                                        ));
+                                        logged_name = true;
+                                    }
+                                    match parse_vid_pid(&name) {
+                                        Some(v) => {
+                                            a.dev_cache.lock().unwrap().insert(key, v);
+                                            Some(v)
+                                        }
+                                        None => None,
+                                    }
+                                }
+                            }
                         }
-                        None => None,
+                    };
+
+                    if let Some(id) = id {
+                        let mut last = a.last_used.lock().unwrap();
+                        let switched = *last != Some(id);
+                        if switched {
+                            *last = Some(id);
+                            log(&format!("active device {:04X}:{:04X}", id.0, id.1));
+                        }
+                        drop(last);
+
+                        let now = now_ms();
+                        let prev = LAST_SCAN_MS.load(Ordering::Relaxed);
+                        if switched || now.saturating_sub(prev) > ACTIVITY_RESCAN_MS {
+                            LAST_SCAN_MS.store(now, Ordering::Relaxed);
+                            let _ = a.tx.send(());
+                        }
                     }
                 }
-            };
-
-            if let Some(id) = id {
-                let mut last = a.last_used.lock().unwrap();
-                if *last != Some(id) {
-                    *last = Some(id);
-                    drop(last);
-                    // Switched mice: rescan now so the ring follows immediately
-                    // instead of waiting out the current interval.
-                    let _ = a.tx.send(());
-                }
+                offset += dwsize;
             }
             0
         }
