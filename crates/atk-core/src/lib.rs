@@ -23,6 +23,8 @@ pub enum Family {
     Compx52,
     /// 64-byte report, usage page 0xFF05, link index selects cable or dongle.
     Nordic54,
+    /// 20-byte report, usage 0xFF02, report ID 0x13, checksum in the last byte.
+    Mchose20,
 }
 
 impl fmt::Display for Family {
@@ -30,6 +32,7 @@ impl fmt::Display for Family {
         match self {
             Family::Compx52 => f.write_str("compx-17"),
             Family::Nordic54 => f.write_str("nordic-64"),
+            Family::Mchose20 => f.write_str("mchose-20"),
         }
     }
 }
@@ -181,6 +184,13 @@ fn query(col: &hid::Collection, family: Family) -> Result<Reading, QueryError> {
                 .map_err(QueryError::from_io)?;
             let res = ep.read(in_len, 250).map_err(QueryError::from_io)?;
             protocol::compx52::parse(&res)
+        }
+        Family::Mchose20 => {
+            ep.drain(in_len, 3);
+            ep.write(&protocol::mchose20::request(), 250)
+                .map_err(QueryError::from_io)?;
+            let res = ep.read(in_len, 250).map_err(QueryError::from_io)?;
+            protocol::mchose20::parse(&res)
         }
         Family::Nordic54 => {
             // Link index 1 reaches a mouse behind the dongle, 0 reaches one on

@@ -157,6 +157,12 @@ pub const MODELS: &[Model] = &[
         pid: 0x1278,
         link: Link::Receiver,
     },
+    Model {
+        name: "MCHOSE A7 V2 PRO",
+        vid: 0x3554,
+        pid: 0xFA09,
+        link: Link::Receiver,
+    },
 ];
 
 pub fn lookup(vid: u16, pid: u16) -> Option<&'static Model> {
