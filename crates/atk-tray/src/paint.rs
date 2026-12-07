@@ -39,6 +39,14 @@ pub unsafe fn paint(
     FillRect(hdc, &full, brush);
     DeleteObject(brush);
 
+    // Two or more devices get a compact list: with a mouse on each receiver
+    // the user switches between them, so hiding one behind "the" reading is
+    // worse than showing both at a glance.
+    if rows.len() >= 2 {
+        paint_list(hdc, rows, fonts, updated, w);
+        return;
+    }
+
     let dev = rows
         .iter()
         .find(|r| r.result.is_ok())
@@ -321,4 +329,121 @@ fn return_msg(e: &QueryError) -> &'static str {
         QueryError::Timeout | QueryError::NoReply => "鼠标未响应",
         QueryError::Asleep => "鼠标休眠中",
     }
+}
+
+/// Rounded progress bar, reused by the list layout.
+unsafe fn draw_bar(hdc: HANDLE, x: i32, y: i32, width: i32, bar_h: i32, pct: u8, accent: u32) {
+    // A brush must be selected out of the DC before DeleteObject, otherwise
+    // the delete fails and the handle leaks on every repaint.
+    let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+
+    let track_brush = CreateSolidBrush(TRACK);
+    let old_brush = SelectObject(hdc, track_brush);
+    RoundRect(hdc, x, y, x + width, y + bar_h, bar_h, bar_h);
+    SelectObject(hdc, old_brush);
+    DeleteObject(track_brush);
+
+    let fill_w = ((width as f32) * (pct as f32 / 100.0)).round() as i32;
+    if fill_w > 2 {
+        let fill_brush = CreateSolidBrush(accent);
+        let fb = SelectObject(hdc, fill_brush);
+        RoundRect(hdc, x, y, x + fill_w.max(bar_h), y + bar_h, bar_h, bar_h);
+        SelectObject(hdc, fb);
+        DeleteObject(fill_brush);
+    }
+
+    SelectObject(hdc, old_pen);
+}
+
+/// Compact list for two or more devices: name and percentage on one line,
+/// bar underneath. At most three fit; the footer still reports the total.
+unsafe fn paint_list(hdc: HANDLE, rows: &[DeviceReading], fonts: &Fonts, updated: &str, w: i32) {
+    const ROW_H: i32 = 58;
+    const TOP: i32 = 14;
+    const MAX: usize = 3;
+
+    let shown = rows.len().min(MAX);
+    for (i, row) in rows.iter().take(MAX).enumerate() {
+        let y = TOP + i as i32 * ROW_H;
+
+        let mut rc_name = RECT {
+            left: 26,
+            top: y,
+            right: w - 120,
+            bottom: y + 24,
+        };
+        text(
+            hdc,
+            fonts.mid,
+            &row.name,
+            MUTED,
+            &mut rc_name,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+        );
+
+        let mut rc_pct = RECT {
+            left: w - 120,
+            top: y,
+            right: w - 26,
+            bottom: y + 24,
+        };
+
+        match &row.result {
+            Ok(v) => {
+                let charging = matches!(v.power, Power::Charging | Power::Full);
+                let accent = battery_color(v.percent, charging);
+                text(
+                    hdc,
+                    fonts.mid,
+                    &format!("{}%", v.percent),
+                    INK,
+                    &mut rc_pct,
+                    DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+                );
+                draw_bar(hdc, 26, y + 28, w - 52, 8, v.percent, accent);
+            }
+            Err(_) => {
+                text(
+                    hdc,
+                    fonts.mid,
+                    "--",
+                    HINT,
+                    &mut rc_pct,
+                    DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+                );
+                draw_bar(hdc, 26, y + 28, w - 52, 8, 0, TRACK);
+            }
+        }
+    }
+
+    let fy = TOP + shown as i32 * ROW_H + 6;
+    let mut rc_l = RECT {
+        left: 26,
+        top: fy,
+        right: w - 26,
+        bottom: fy + 20,
+    };
+    text(
+        hdc,
+        fonts.small,
+        &format!("更新于 {updated}"),
+        HINT,
+        &mut rc_l,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
+
+    let mut rc_r = RECT {
+        left: 26,
+        top: fy,
+        right: w - 26,
+        bottom: fy + 20,
+    };
+    text(
+        hdc,
+        fonts.small,
+        &format!("共 {} 台设备", rows.len()),
+        HINT,
+        &mut rc_r,
+        DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+    );
 }

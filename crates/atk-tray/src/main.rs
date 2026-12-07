@@ -147,28 +147,38 @@ impl App {
     }
 
     fn refresh_tray(&mut self) {
-        let info: Option<(u8, bool, String)> = {
+        let (lowest, tip): (Option<(u8, bool)>, String) = {
             let rows = self.rows.lock().unwrap();
             let updated = self.updated.lock().unwrap().clone();
-            match rows.iter().find(|r| r.result.is_ok()) {
-                Some(d) => match &d.result {
-                    Ok(v) => Some((
-                        v.percent,
-                        matches!(v.power, Power::Charging | Power::Full),
-                        format!("{} · {}%  {}", d.name, v.percent, updated),
-                    )),
-                    Err(_) => None,
-                },
-                None => None,
-            }
+
+            // The tray has room for exactly one ring, so surface the lowest
+            // reading: with two mice in rotation, the one about to die is the
+            // one worth seeing. The tooltip lists every device.
+            let lowest = rows
+                .iter()
+                .filter_map(|d| d.result.as_ref().ok().map(|v| (d, v)))
+                .min_by_key(|(_, v)| v.percent)
+                .map(|(_, v)| (v.percent, matches!(v.power, Power::Charging | Power::Full)));
+
+            let tip = if rows.is_empty() {
+                "ATK 电量 · 未检测到设备".to_string()
+            } else {
+                let mut t = String::new();
+                for d in rows.iter() {
+                    match &d.result {
+                        Ok(v) => t.push_str(&format!("{} {}%\n", d.name, v.percent)),
+                        Err(_) => t.push_str(&format!("{} --\n", d.name)),
+                    }
+                }
+                t.push_str(&updated);
+                t
+            };
+            (lowest, tip)
         };
         unsafe {
-            let (new_icon, tip) = match info {
-                Some((pct, charging, tip)) => (icon::make_icon(pct, charging), tip),
-                None => (
-                    icon::make_idle_icon(),
-                    "ATK 电量 · 未检测到设备".to_string(),
-                ),
+            let new_icon = match lowest {
+                Some((pct, charging)) => icon::make_icon(pct, charging),
+                None => icon::make_idle_icon(),
             };
             if new_icon.is_null() {
                 return;
