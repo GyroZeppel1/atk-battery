@@ -397,7 +397,6 @@ unsafe extern "system" fn wndproc(hwnd: HANDLE, msg: u32, wp: usize, lp: isize) 
             let events = if read == u32::MAX { 0 } else { read as usize };
             let total = size as usize;
             let mut offset = 0usize;
-            let mut logged_name = false;
             for _ in 0..events {
                 if offset + hdr_size > total {
                     break;
@@ -435,13 +434,13 @@ unsafe extern "system" fn wndproc(hwnd: HANDLE, msg: u32, wp: usize, lp: isize) 
                                     None
                                 } else {
                                     let name = String::from_utf16_lossy(&nb);
-                                    if !logged_name {
-                                        log(&format!(
-                                            "raw input device: {}",
-                                            name.trim_end_matches('\0')
-                                        ));
-                                        logged_name = true;
-                                    }
+                                    // Log every newly-seen device handle, not just
+                                    // the first of a batch: with two mice in use we
+                                    // need to see which one actually moved.
+                                    log(&format!(
+                                        "raw input device: {}",
+                                        name.trim_end_matches('\0')
+                                    ));
                                     match parse_vid_pid(&name) {
                                         Some(v) => {
                                             a.dev_cache.lock().unwrap().insert(key, v);
