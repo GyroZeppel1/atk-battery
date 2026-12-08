@@ -21,7 +21,6 @@ use winui::*;
 
 const CLASS_NAME: &str = "AtkBatteryPanel";
 const TITLE: &str = "ATK 电量";
-const TRAY_ID: u32 = 1;
 const IDC_ARROW: usize = 32512;
 
 const ID_OPEN: usize = 1;
@@ -33,20 +32,14 @@ const ID_DESKTOP: usize = 6;
 
 struct App {
     hwnd: HANDLE,
-    tray_icon: HANDLE,
-    tray_added: bool,
+    /// One tray icon per battery device. Key = stable uID from VID/PID,
+    /// value = the HICON currently installed for that slot.
+    tray: HashMap<u32, HANDLE>,
     fonts: Fonts,
     rows: Arc<Mutex<Vec<DeviceReading>>>,
     updated: Arc<Mutex<String>>,
     interval: Arc<AtomicU64>,
     settings: settings::Settings,
-    /// VID/PID of the mouse that moved most recently, from Raw Input.
-    last_used: Mutex<Option<(u16, u16)>>,
-    /// Raw Input device handle -> VID/PID, so we do not ask for the name on
-    /// every single mouse event.
-    dev_cache: Mutex<HashMap<isize, (u16, u16)>>,
-    /// Last device drawn on the tray ring, for change logging only.
-    last_shown: Option<String>,
     tx: Sender<()>,
 }
 
@@ -56,8 +49,18 @@ static mut APP: *mut App = ptr::null_mut();
 /// that mouse activity triggers.
 static LAST_SCAN_MS: AtomicU64 = AtomicU64::new(0);
 
-/// Minimum gap between two activity-triggered scans.
+/// Timestamp of the last wake-probe scan (see WM_INPUT). Kept separate so a
+/// long-sleeping device does not turn every movement into a 100 ms rescan.
+static LAST_WAKE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Minimum gap between two activity-triggered scans. Mouse movement fires
+/// hundreds of WM_INPUT per second, so a full HID scan on each is wasteful.
 const ACTIVITY_RESCAN_MS: u64 = 400;
+
+/// A sleeping device that just got movement deserves one immediate probe —
+/// like the vendor web driver reacting to inputreport. Throttled so a device
+/// stuck asleep (or a stray input source) cannot spin at 100 ms forever.
+const WAKE_PROBE_THROTTLE_MS: u64 = 2000;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -95,11 +98,18 @@ fn now_hms() -> String {
     }
 }
 
-fn make_nid(hwnd: HANDLE, icon: HANDLE, tip: &str) -> NOTIFYICONDATAW {
+/// Stable tray slot id for a device. Windows identifies tray icons by
+/// (hwnd, uID), so packing VID/PID keeps a slot stable across rescans and
+/// gives every device its own icon.
+fn tray_uid(vid: u16, pid: u16) -> u32 {
+    ((vid as u32) << 16) | pid as u32
+}
+
+fn make_nid(hwnd: HANDLE, uid: u32, icon: HANDLE, tip: &str) -> NOTIFYICONDATAW {
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
-    nid.uID = TRAY_ID;
+    nid.uID = uid;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_APP_TRAY;
     nid.hIcon = icon;
@@ -111,16 +121,12 @@ impl App {
     fn new(tx: Sender<()>) -> Self {
         Self {
             hwnd: ptr::null_mut(),
-            tray_icon: ptr::null_mut(),
-            tray_added: false,
+            tray: HashMap::new(),
             fonts: Fonts::new(),
             rows: Arc::new(Mutex::new(Vec::new())),
             updated: Arc::new(Mutex::new(String::new())),
             interval: Arc::new(AtomicU64::new(60)),
             settings: settings::Settings::default(),
-            last_used: Mutex::new(None),
-            dev_cache: Mutex::new(HashMap::new()),
-            last_shown: None,
             tx,
         }
     }
@@ -156,116 +162,95 @@ impl App {
         });
     }
 
-    fn add_tray(&mut self) {
-        unsafe {
-            let i = icon::make_idle_icon();
-            if i.is_null() {
-                return;
-            }
-            self.tray_icon = i;
-            let nid = make_nid(self.hwnd, i, "ATK 电量 · 读取中");
-            let ok = Shell_NotifyIconW(NIM_ADD, &nid);
-            log(&format!(
-                "add_tray icon={:?} shell={} cbSize={}",
-                i, ok, nid.cbSize
-            ));
-            self.tray_added = true;
-        }
-    }
-
+    /// One tray icon per device: each ring shows that device's own reading.
+    /// No "follow the last used mouse" logic — with N devices there are just
+    /// N icons, so switching mice never has to race a single shared slot.
     fn refresh_tray(&mut self) {
-        let (selected, tip, shown): (Option<(u8, bool)>, String, Option<String>) = {
-            let rows = self.rows.lock().unwrap();
-            let updated = self.updated.lock().unwrap().clone();
-            let last = *self.last_used.lock().unwrap();
+        let rows = self.rows.lock().unwrap().clone();
 
-            // The tray has room for exactly one ring, so surface the lowest
-            // reading: with two mice in rotation, the one about to die is the
-            // one worth seeing. The tooltip lists every device.
-            let lowest = rows
-                .iter()
-                .filter_map(|d| d.result.as_ref().ok().map(|v| (d, v)))
-                .min_by_key(|(_, v)| v.percent)
-                .map(|(d, _)| d);
-
-            // The device the user last moved wins, even if it is asleep: the
-            // tray is meant to answer "how is the mouse in my hand doing?".
-            // Raw Input IDs are translated first: a receiver can expose its
-            // mouse interface under a different VID/PID than the HID
-            // collection that carries the battery report. Without this the
-            // MCHOSE (input 3837:100A, battery 3554:FA09) never matched.
-            let recent = last.and_then(|(v, p)| {
-                let (v, p) = battery_id_for_activity(v, p);
-                rows.iter().find(|d| d.vid == v && d.pid == p)
-            });
-            let chosen = recent.or(lowest);
-            let shown = chosen.map(|d| d.name.clone());
-
-            let selected = chosen.and_then(|d| {
-                d.result
-                    .as_ref()
-                    .ok()
-                    .map(|v| (v.percent, matches!(v.power, Power::Charging | Power::Full)))
-            });
-
-            let tip = if rows.is_empty() {
-                "ATK 电量 · 未检测到设备".to_string()
-            } else {
-                let mut t = String::new();
-                for d in rows.iter() {
-                    match &d.result {
-                        Ok(v) => t.push_str(&format!("{} {}%\n", d.name, v.percent)),
-                        Err(_) => t.push_str(&format!("{} --\n", d.name)),
-                    }
+        // Build the desired set of tray slots from the latest scan.
+        let mut want: HashMap<u32, (HANDLE, String)> = HashMap::new();
+        if rows.is_empty() {
+            // No device yet: one placeholder so the tray is still reachable.
+            let icon = icon::make_idle_icon();
+            want.insert(
+                tray_uid(0, 0),
+                (icon, "ATK 电量 · 未检测到设备".to_string()),
+            );
+        } else {
+            for d in rows.iter() {
+                let (pct, charging, text) = match &d.result {
+                    Ok(v) => (
+                        v.percent,
+                        matches!(v.power, Power::Charging | Power::Full),
+                        format!("{} {}%", d.name, v.percent),
+                    ),
+                    Err(_) => (0, false, format!("{} 无响应（休眠中）", d.name)),
+                };
+                let icon = if d.result.is_ok() {
+                    icon::make_icon(pct, charging)
+                } else {
+                    icon::make_idle_icon()
+                };
+                if icon.is_null() {
+                    continue;
                 }
-                t.push_str(&updated);
-                t
-            };
-            (selected, tip, shown)
-        };
-        if shown != self.last_shown {
-            log(&format!(
-                "tray shows {}",
-                shown.as_deref().unwrap_or("idle")
-            ));
-            self.last_shown = shown;
+                let uid = tray_uid(d.vid, d.pid);
+                want.insert(uid, (icon, text));
+            }
         }
+
         unsafe {
-            let new_icon = match selected {
-                Some((pct, charging)) => icon::make_icon(pct, charging),
-                None => icon::make_idle_icon(),
-            };
-            if new_icon.is_null() {
-                return;
+            // Drop icons whose device disappeared (unplugged / no longer seen).
+            let gone: Vec<u32> = self
+                .tray
+                .keys()
+                .filter(|uid| !want.contains_key(uid))
+                .copied()
+                .collect();
+            for uid in gone {
+                let nid = make_nid(self.hwnd, uid, ptr::null_mut(), "");
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+                if let Some(old) = self.tray.remove(&uid) {
+                    DestroyIcon(old);
+                }
+                log(&format!("tray delete uid={:08X}", uid));
             }
-            if !self.tray_icon.is_null() {
-                DestroyIcon(self.tray_icon);
+
+            // Add new slots / update existing ones, destroying the old HICON.
+            for (uid, (icon, tip)) in want {
+                let is_new = !self.tray.contains_key(&uid);
+                let nid = make_nid(self.hwnd, uid, icon, &tip);
+                let ok = if is_new {
+                    Shell_NotifyIconW(NIM_ADD, &nid)
+                } else {
+                    Shell_NotifyIconW(NIM_MODIFY, &nid)
+                };
+                log(&format!(
+                    "tray {} uid={:08X} shell={} tip={}",
+                    if is_new { "add" } else { "mod" },
+                    uid,
+                    ok,
+                    tip
+                ));
+                if let Some(old) = self.tray.insert(uid, icon) {
+                    DestroyIcon(old);
+                }
             }
-            self.tray_icon = new_icon;
-            let nid = make_nid(self.hwnd, new_icon, &tip);
-            let ok = if self.tray_added {
-                Shell_NotifyIconW(NIM_MODIFY, &nid)
-            } else {
-                self.tray_added = true;
-                Shell_NotifyIconW(NIM_ADD, &nid)
-            };
-            log(&format!(
-                "refresh_tray icon={:?} shell={} tip={}",
-                new_icon, ok, tip
-            ));
         }
     }
 
     fn remove_tray(&mut self) {
         unsafe {
-            if self.tray_added {
-                let nid = make_nid(self.hwnd, ptr::null_mut(), "");
+            for uid in self.tray.keys() {
+                let nid = make_nid(self.hwnd, *uid, ptr::null_mut(), "");
                 Shell_NotifyIconW(NIM_DELETE, &nid);
-                self.tray_added = false;
             }
-            if !self.tray_icon.is_null() {
-                DestroyIcon(self.tray_icon);
-                self.tray_icon = ptr::null_mut();
+            for (uid, icon) in self.tray.drain() {
+                if !icon.is_null() {
+                    DestroyIcon(icon);
+                }
+                log(&format!("tray remove uid={:08X}", uid));
             }
         }
     }
@@ -371,9 +356,11 @@ unsafe extern "system" fn wndproc(hwnd: HANDLE, msg: u32, wp: usize, lp: isize) 
             0
         }
         WM_INPUT => {
-            // The wParam of WM_INPUT is not a usable HRAWINPUT here (it came
-            // through as 0/1), so read the queue directly instead of decoding
-            // a single event handle.
+            // A WM_INPUT arrival is our "the user is moving something" signal.
+            // We no longer need to decode which device moved: every device has
+            // its own tray icon, so there is no single slot to switch. Just
+            // drain the queue so messages keep flowing, then decide how soon
+            // to rescan.
             let hdr_size = std::mem::size_of::<RAWINPUTHEADER>();
             let mut buf = [0u8; 4096];
             let mut size = buf.len() as u32;
@@ -382,105 +369,29 @@ unsafe extern "system" fn wndproc(hwnd: HANDLE, msg: u32, wp: usize, lp: isize) 
                 &mut size,
                 hdr_size as u32,
             );
+            // Drain is best-effort; GetRawInputBuffer often returns 0 once the
+            // event has been delivered to the message, which is fine.
 
             let a = app();
-            // A WM_INPUT arrival means the user moved something even when the
-            // queue comes back empty, which it often does once the event has
-            // been delivered. Refreshing only on a non-empty read made the
-            // panel look dead while the mouse was moving.
-            let saw_activity = true;
-
-            // GetRawInputBuffer returns the *number of events*; the byte count
-            // comes back through the size parameter. Using the return value as
-            // a byte length made the loop condition never hold, so not a single
-            // event was ever parsed.
-            let events = if read == u32::MAX { 0 } else { read as usize };
-            let total = size as usize;
-            let mut offset = 0usize;
-            for _ in 0..events {
-                if offset + hdr_size > total {
-                    break;
+            let now = now_ms();
+            // One immediate probe when a sleeping device shows activity, the
+            // way the vendor web driver queries off its inputreport event.
+            // Throttled so a device that stays asleep (or a stray input source)
+            // cannot spin a full HID scan every 100 ms.
+            let any_asleep = a.rows.lock().unwrap().iter().any(|d| d.result.is_err());
+            let wake_probe = any_asleep
+                && now.saturating_sub(LAST_WAKE_MS.load(Ordering::Relaxed))
+                    > WAKE_PROBE_THROTTLE_MS;
+            let within_gap =
+                now.saturating_sub(LAST_SCAN_MS.load(Ordering::Relaxed)) <= ACTIVITY_RESCAN_MS;
+            if wake_probe || !within_gap {
+                LAST_SCAN_MS.store(now, Ordering::Relaxed);
+                if wake_probe {
+                    LAST_WAKE_MS.store(now, Ordering::Relaxed);
                 }
-                let hdr = unsafe { &*(buf.as_ptr().add(offset) as *const RAWINPUTHEADER) };
-                let hdev = hdr.hDevice;
-                let dwsize = hdr.dwSize as usize;
-                if dwsize < hdr_size || offset + dwsize > total {
-                    break;
-                }
-                if !hdev.is_null() {
-                    let key = hdev as isize;
-                    let cached = a.dev_cache.lock().unwrap().get(&key).copied();
-                    let id = match cached {
-                        Some(v) => Some(v),
-                        None => {
-                            let mut nlen: u32 = 0;
-                            GetRawInputDeviceInfoW(
-                                hdev,
-                                RIDI_DEVICENAME,
-                                ptr::null_mut(),
-                                &mut nlen,
-                            );
-                            if nlen == 0 {
-                                None
-                            } else {
-                                let mut nb = vec![0u16; nlen as usize];
-                                if GetRawInputDeviceInfoW(
-                                    hdev,
-                                    RIDI_DEVICENAME,
-                                    nb.as_mut_ptr() as *mut std::ffi::c_void,
-                                    &mut nlen,
-                                ) == u32::MAX
-                                {
-                                    None
-                                } else {
-                                    let name = String::from_utf16_lossy(&nb);
-                                    // Log every newly-seen device handle, not just
-                                    // the first of a batch: with two mice in use we
-                                    // need to see which one actually moved.
-                                    log(&format!(
-                                        "raw input device: {}",
-                                        name.trim_end_matches('\0')
-                                    ));
-                                    match parse_vid_pid(&name) {
-                                        Some(v) => {
-                                            a.dev_cache.lock().unwrap().insert(key, v);
-                                            Some(v)
-                                        }
-                                        None => None,
-                                    }
-                                }
-                            }
-                        }
-                    };
-
-                    if let Some(id) = id {
-                        let mut last = a.last_used.lock().unwrap();
-                        let switched = *last != Some(id);
-                        if switched {
-                            *last = Some(id);
-                            log(&format!("active device {:04X}:{:04X}", id.0, id.1));
-                        }
-                        drop(last);
-
-                        if switched {
-                            // A different mouse moved: rescan at once, the
-                            // ring must not keep showing the other device.
-                            LAST_SCAN_MS.store(now_ms(), Ordering::Relaxed);
-                            let _ = a.tx.send(());
-                        }
-                    }
-                }
-                offset += dwsize;
+                let _ = a.tx.send(());
             }
-
-            if saw_activity {
-                let now = now_ms();
-                let prev = LAST_SCAN_MS.load(Ordering::Relaxed);
-                if now.saturating_sub(prev) > ACTIVITY_RESCAN_MS {
-                    LAST_SCAN_MS.store(now, Ordering::Relaxed);
-                    let _ = a.tx.send(());
-                }
-            }
+            let _ = read;
             0
         }
         WM_APP_TRAY => {
@@ -609,11 +520,12 @@ fn main() {
         let a = app();
         a.hwnd = hwnd;
         a.settings = settings::load();
-        a.add_tray();
+        // Tray icons are created by refresh_tray() on the first scan result,
+        // one per discovered device.
         a.start_worker(rx);
 
-        // Watch every mouse, even while our window is not focused, so the
-        // tray can follow whichever device the user actually picked up.
+        // Watch mouse activity even while unfocused: it is the wake signal
+        // that tells us a sleeping device may now answer a battery query.
         let rid = RAWINPUTDEVICE {
             usUsagePage: 0x01,
             usUsage: 0x02,
@@ -642,39 +554,14 @@ fn main() {
     }
 }
 
-/// Pull VID/PID out of a Raw Input device path such as
-/// `\\?\HID#VID_3554&PID_FA09&MI_00&Col01#...`
-fn parse_vid_pid(path: &str) -> Option<(u16, u16)> {
-    let lower = path.to_ascii_lowercase();
-    let v = lower.find("vid_")? + 4;
-    let vid = u16::from_str_radix(lower.get(v..v + 4)?, 16).ok()?;
-    let p = lower.find("pid_")? + 4;
-    let pid = u16::from_str_radix(lower.get(p..p + 4)?, 16).ok()?;
-    Some((vid, pid))
-}
-
-/// Raw Input reports the standard mouse interface, which can live on a
-/// different VID/PID than the HID collection that answers battery queries.
-/// Translate known aliases so the tray ring follows the mouse in hand.
-fn battery_id_for_activity(vid: u16, pid: u16) -> (u16, u16) {
-    match (vid, pid) {
-        // MCHOSE A7 V2 PRO: input 3837:100A, battery receiver 3554:FA09.
-        (0x3837, 0x100A) => (0x3554, 0xFA09),
-        _ => (vid, pid),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::battery_id_for_activity;
+    use super::tray_uid;
 
     #[test]
-    fn maps_mchose_mouse_to_battery_receiver() {
-        assert_eq!(battery_id_for_activity(0x3837, 0x100A), (0x3554, 0xFA09));
-    }
-
-    #[test]
-    fn keeps_unmapped_ids_unchanged() {
-        assert_eq!(battery_id_for_activity(0x373B, 0x1278), (0x373B, 0x1278));
+    fn tray_slot_is_stable_and_unique_per_device() {
+        assert_eq!(tray_uid(0x373B, 0x1278), 0x373B_1278);
+        assert_eq!(tray_uid(0x3554, 0xFA09), 0x3554_FA09);
+        assert_ne!(tray_uid(0x373B, 0x1278), tray_uid(0x3554, 0xFA09));
     }
 }
