@@ -45,6 +45,8 @@ struct App {
     /// Raw Input device handle -> VID/PID, so we do not ask for the name on
     /// every single mouse event.
     dev_cache: Mutex<HashMap<isize, (u16, u16)>>,
+    /// Last device drawn on the tray ring, for change logging only.
+    last_shown: Option<String>,
     tx: Sender<()>,
 }
 
@@ -118,6 +120,7 @@ impl App {
             settings: settings::Settings::default(),
             last_used: Mutex::new(None),
             dev_cache: Mutex::new(HashMap::new()),
+            last_shown: None,
             tx,
         }
     }
@@ -171,7 +174,7 @@ impl App {
     }
 
     fn refresh_tray(&mut self) {
-        let (selected, tip): (Option<(u8, bool)>, String) = {
+        let (selected, tip, shown): (Option<(u8, bool)>, String, Option<String>) = {
             let rows = self.rows.lock().unwrap();
             let updated = self.updated.lock().unwrap().clone();
             let last = *self.last_used.lock().unwrap();
@@ -187,8 +190,16 @@ impl App {
 
             // The device the user last moved wins, even if it is asleep: the
             // tray is meant to answer "how is the mouse in my hand doing?".
-            let recent = last.and_then(|(v, p)| rows.iter().find(|d| d.vid == v && d.pid == p));
+            // Raw Input IDs are translated first: a receiver can expose its
+            // mouse interface under a different VID/PID than the HID
+            // collection that carries the battery report. Without this the
+            // MCHOSE (input 3837:100A, battery 3554:FA09) never matched.
+            let recent = last.and_then(|(v, p)| {
+                let (v, p) = battery_id_for_activity(v, p);
+                rows.iter().find(|d| d.vid == v && d.pid == p)
+            });
             let chosen = recent.or(lowest);
+            let shown = chosen.map(|d| d.name.clone());
 
             let selected = chosen.and_then(|d| {
                 d.result
@@ -210,8 +221,15 @@ impl App {
                 t.push_str(&updated);
                 t
             };
-            (selected, tip)
+            (selected, tip, shown)
         };
+        if shown != self.last_shown {
+            log(&format!(
+                "tray shows {}",
+                shown.as_deref().unwrap_or("idle")
+            ));
+            self.last_shown = shown;
+        }
         unsafe {
             let new_icon = match selected {
                 Some((pct, charging)) => icon::make_icon(pct, charging),
@@ -364,16 +382,19 @@ unsafe extern "system" fn wndproc(hwnd: HANDLE, msg: u32, wp: usize, lp: isize) 
                 &mut size,
                 hdr_size as u32,
             );
-            if read == u32::MAX || read == 0 {
-                return 0;
-            }
+
+            let a = app();
+            // A WM_INPUT arrival means the user moved something even when the
+            // queue comes back empty, which it often does once the event has
+            // been delivered. Refreshing only on a non-empty read made the
+            // panel look dead while the mouse was moving.
+            let saw_activity = true;
 
             // GetRawInputBuffer returns the *number of events*; the byte count
             // comes back through the size parameter. Using the return value as
             // a byte length made the loop condition never hold, so not a single
             // event was ever parsed.
-            let a = app();
-            let events = read as usize;
+            let events = if read == u32::MAX { 0 } else { read as usize };
             let total = size as usize;
             let mut offset = 0usize;
             let mut logged_name = false;
@@ -442,15 +463,24 @@ unsafe extern "system" fn wndproc(hwnd: HANDLE, msg: u32, wp: usize, lp: isize) 
                         }
                         drop(last);
 
-                        let now = now_ms();
-                        let prev = LAST_SCAN_MS.load(Ordering::Relaxed);
-                        if switched || now.saturating_sub(prev) > ACTIVITY_RESCAN_MS {
-                            LAST_SCAN_MS.store(now, Ordering::Relaxed);
+                        if switched {
+                            // A different mouse moved: rescan at once, the
+                            // ring must not keep showing the other device.
+                            LAST_SCAN_MS.store(now_ms(), Ordering::Relaxed);
                             let _ = a.tx.send(());
                         }
                     }
                 }
                 offset += dwsize;
+            }
+
+            if saw_activity {
+                let now = now_ms();
+                let prev = LAST_SCAN_MS.load(Ordering::Relaxed);
+                if now.saturating_sub(prev) > ACTIVITY_RESCAN_MS {
+                    LAST_SCAN_MS.store(now, Ordering::Relaxed);
+                    let _ = a.tx.send(());
+                }
             }
             0
         }
@@ -622,4 +652,30 @@ fn parse_vid_pid(path: &str) -> Option<(u16, u16)> {
     let p = lower.find("pid_")? + 4;
     let pid = u16::from_str_radix(lower.get(p..p + 4)?, 16).ok()?;
     Some((vid, pid))
+}
+
+/// Raw Input reports the standard mouse interface, which can live on a
+/// different VID/PID than the HID collection that answers battery queries.
+/// Translate known aliases so the tray ring follows the mouse in hand.
+fn battery_id_for_activity(vid: u16, pid: u16) -> (u16, u16) {
+    match (vid, pid) {
+        // MCHOSE A7 V2 PRO: input 3837:100A, battery receiver 3554:FA09.
+        (0x3837, 0x100A) => (0x3554, 0xFA09),
+        _ => (vid, pid),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::battery_id_for_activity;
+
+    #[test]
+    fn maps_mchose_mouse_to_battery_receiver() {
+        assert_eq!(battery_id_for_activity(0x3837, 0x100A), (0x3554, 0xFA09));
+    }
+
+    #[test]
+    fn keeps_unmapped_ids_unchanged() {
+        assert_eq!(battery_id_for_activity(0x373B, 0x1278), (0x373B, 0x1278));
+    }
 }
