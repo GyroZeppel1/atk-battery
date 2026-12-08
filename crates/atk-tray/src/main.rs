@@ -30,11 +30,26 @@ const ID_STARTUP: usize = 4;
 const ID_SHOW_PANEL: usize = 5;
 const ID_DESKTOP: usize = 6;
 
+/// What a tray icon currently shows, so an unchanged reading does not rebuild
+/// the HICON or call Shell_NotifyIcon again.
+struct TrayState {
+    icon: HANDLE,
+    view: DeviceView,
+}
+
+/// The drawable state of one device's tray icon. Equality is the "did anything
+/// visible change" test used to skip redundant GDI work.
+#[derive(PartialEq, Eq, Clone)]
+struct DeviceView {
+    pct: u8,
+    charging: bool,
+    asleep: bool,
+}
+
 struct App {
     hwnd: HANDLE,
-    /// One tray icon per battery device. Key = stable uID from VID/PID,
-    /// value = the HICON currently installed for that slot.
-    tray: HashMap<u32, HANDLE>,
+    /// One tray icon per battery device. Key = stable uID from VID/PID.
+    tray: HashMap<u32, TrayState>,
     fonts: Fonts,
     rows: Arc<Mutex<Vec<DeviceReading>>>,
     updated: Arc<Mutex<String>>,
@@ -168,35 +183,40 @@ impl App {
     fn refresh_tray(&mut self) {
         let rows = self.rows.lock().unwrap().clone();
 
-        // Build the desired set of tray slots from the latest scan.
-        let mut want: HashMap<u32, (HANDLE, String)> = HashMap::new();
+        // Build the desired view for every device, carrying both what to draw
+        // and what to show in the tooltip.
+        let mut want: HashMap<u32, (DeviceView, String)> = HashMap::new();
         if rows.is_empty() {
-            // No device yet: one placeholder so the tray is still reachable.
-            let icon = icon::make_idle_icon();
             want.insert(
                 tray_uid(0, 0),
-                (icon, "ATK 电量 · 未检测到设备".to_string()),
+                (
+                    DeviceView {
+                        pct: 0,
+                        charging: false,
+                        asleep: true,
+                    },
+                    "ATK 电量 · 未检测到设备".to_string(),
+                ),
             );
         } else {
             for d in rows.iter() {
-                let (pct, charging, text) = match &d.result {
-                    Ok(v) => (
-                        v.percent,
-                        matches!(v.power, Power::Charging | Power::Full),
-                        format!("{} {}%", d.name, v.percent),
-                    ),
-                    Err(_) => (0, false, format!("{} 无响应（休眠中）", d.name)),
+                let view = match &d.result {
+                    Ok(v) => DeviceView {
+                        pct: v.percent,
+                        charging: matches!(v.power, Power::Charging | Power::Full),
+                        asleep: false,
+                    },
+                    Err(_) => DeviceView {
+                        pct: 0,
+                        charging: false,
+                        asleep: true,
+                    },
                 };
-                let icon = if d.result.is_ok() {
-                    icon::make_icon(pct, charging)
-                } else {
-                    icon::make_idle_icon()
+                let tip = match &d.result {
+                    Ok(v) => format!("{} {}%", d.name, v.percent),
+                    Err(_) => format!("{} 无响应（休眠中）", d.name),
                 };
-                if icon.is_null() {
-                    continue;
-                }
-                let uid = tray_uid(d.vid, d.pid);
-                want.insert(uid, (icon, text));
+                want.insert(tray_uid(d.vid, d.pid), (view, tip));
             }
         }
 
@@ -212,14 +232,28 @@ impl App {
                 let nid = make_nid(self.hwnd, uid, ptr::null_mut(), "");
                 Shell_NotifyIconW(NIM_DELETE, &nid);
                 if let Some(old) = self.tray.remove(&uid) {
-                    DestroyIcon(old);
+                    DestroyIcon(old.icon);
                 }
                 log(&format!("tray delete uid={:08X}", uid));
             }
 
-            // Add new slots / update existing ones, destroying the old HICON.
-            for (uid, (icon, tip)) in want {
+            for (uid, (view, tip)) in want {
+                // Skip when nothing the icon shows has changed. This keeps a
+                // continuously-moving mouse from churning HICONs and GDI heap.
+                if let Some(cur) = self.tray.get(&uid) {
+                    if cur.view == view {
+                        continue;
+                    }
+                }
                 let is_new = !self.tray.contains_key(&uid);
+                let icon = if view.asleep {
+                    icon::make_idle_icon()
+                } else {
+                    icon::make_icon(view.pct, view.charging)
+                };
+                if icon.is_null() {
+                    continue;
+                }
                 let nid = make_nid(self.hwnd, uid, icon, &tip);
                 let ok = if is_new {
                     Shell_NotifyIconW(NIM_ADD, &nid)
@@ -233,8 +267,8 @@ impl App {
                     ok,
                     tip
                 ));
-                if let Some(old) = self.tray.insert(uid, icon) {
-                    DestroyIcon(old);
+                if let Some(old) = self.tray.insert(uid, TrayState { icon, view }) {
+                    DestroyIcon(old.icon);
                 }
             }
         }
@@ -246,9 +280,9 @@ impl App {
                 let nid = make_nid(self.hwnd, *uid, ptr::null_mut(), "");
                 Shell_NotifyIconW(NIM_DELETE, &nid);
             }
-            for (uid, icon) in self.tray.drain() {
-                if !icon.is_null() {
-                    DestroyIcon(icon);
+            for (uid, state) in self.tray.drain() {
+                if !state.icon.is_null() {
+                    DestroyIcon(state.icon);
                 }
                 log(&format!("tray remove uid={:08X}", uid));
             }
